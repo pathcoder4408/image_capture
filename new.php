@@ -4,7 +4,19 @@
  * (EDIT CAPABILITY: Shows, removes, and saves existing images)
  */
 
-require_once("../../globals.php");
+require_once(__DIR__ . "/../../globals.php");
+$session = \OpenEMR\Common\Session\SessionWrapperFactory::getInstance()->getActiveSession();
+$bag = \OpenEMR\Core\OEGlobalsBag::getInstance();
+$srcdir = $bag->getSrcDir();
+$rootdir = $bag->getWebRoot() . '/interface';
+$pid = (int)\OpenEMR\Common\Session\PatientSessionUtil::getPid();
+$encounter = (int)($_GET['encounter'] ?? $session->get('encounter') ?? $bag->get('encounter'));
+$userauthorized = $session->get('userauthorized') ?? '0';
+if ($pid <= 0 || $encounter <= 0 || !\OpenEMR\Common\Acl\AclMain::aclCheckCore('encounters', 'notes') ||
+    (isset($_GET['pid']) && (int)$_GET['pid'] !== $pid)) {
+    http_response_code(403);
+    exit('Invalid patient context.');
+}
 require_once("$srcdir/api.inc.php");
 require_once("$srcdir/forms.inc.php");
 
@@ -19,7 +31,7 @@ if (!$encounter) {
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    if (empty($_POST['csrf_token_form']) || !CsrfUtils::verifyCsrfToken($_POST['csrf_token_form'])) {
+    if (empty($_POST['csrf_token_form']) || !CsrfUtils::verifyCsrfToken($_POST['csrf_token_form'], $session)) {
         die("Invalid CSRF token");
     }
 }
@@ -37,7 +49,7 @@ $extensionLoaded = extension_loaded('imagick');
 $isMagickInstalled = false;
 $isMagickExtensionInstalled = false;
 $magickVersion = $magickExtensionVersion = "";
-exec("magick -version", $output, $execReturnCode);
+exec("magick -version 2>/dev/null || convert -version 2>/dev/null", $output, $execReturnCode);
 if ($execReturnCode === 0) {
     $magickVersion .= "System-level ImageMagick is installed.\n";
     $magickVersion .= "Version details:\n" . implode("\n", $output) . "\n";
@@ -55,8 +67,14 @@ if ($extensionLoaded) {
     $magickVersion .= "PHP Imagick extension is not installed or not enabled.\n";
 }
 
-$formid = $_GET['id'] ?? '0';
-$imagedir = $GLOBALS['OE_SITE_DIR'] . "/documents/" . check_file_dir_name($pid) . "/encounters";
+$formid = (int)($_GET['id'] ?? 0);
+if (!sqlQuery("SELECT encounter FROM form_encounter WHERE pid = ? AND encounter = ?", [$pid, $encounter])) {
+    http_response_code(403);
+    exit('Invalid encounter.');
+}
+\OpenEMR\Common\Forms\EncounterFormAccess::assertFormBelongsToSessionPatient($formid, 'image_capture', $pid, $encounter);
+$formrow = [];
+$imagedir = $bag->get('OE_SITE_DIR') . "/documents/" . check_file_dir_name($pid) . "/encounters";
 $capturedImages = [];
 
 // Load previously saved images initially
@@ -112,8 +130,8 @@ if ($_POST['bn_save'] ?? null) {
             if (strpos($imageData, 'data:image/') === 0) {
                 if (preg_match('/^data:image\/(png|jpg|jpeg);base64,/', $imageData, $type)) {
                     $imageData = substr($imageData, strpos($imageData, ',') + 1);
-                    $imageData = base64_decode($imageData);
-                    if ($imageData === false) {
+                    $imageData = base64_decode($imageData, true);
+                    if ($imageData === false || strlen($imageData) > 12000000 || !in_array(@getimagesizefromstring($imageData)[2] ?? 0, [IMAGETYPE_JPEG], true)) {
                         echo xlt('Base64 decode failed');
                         continue;
                     }
@@ -133,7 +151,7 @@ if ($_POST['bn_save'] ?? null) {
         return strpos($img, 'data:image/') !== 0;
     });
     foreach ($savedImages as $basename) {
-        if (!in_array($basename, $selectedImagesFilenames)) {
+        if (!empty($_POST['confirm_remove_images']) && !in_array($basename, $selectedImagesFilenames, true)) {
             @unlink($imagedir . "/" . $basename);
         }
     }
@@ -180,7 +198,7 @@ if ($formid) {
         }
         function deleteme(event) {
             event.stopPropagation();
-            dlgopen('../../patient_file/deleter.php?formid=' + <?php echo js_url($formrow['id']); ?> +'&csrf_token_form=' + <?php echo js_url(CsrfUtils::collectCsrfToken()); ?>, '_blank', 500, 450, '', '', {
+            dlgopen('../../patient_file/deleter.php?formid=' + <?php echo js_url(($formrow['id'] ?? 0)); ?> +'&csrf_token_form=' + <?php echo js_url(CsrfUtils::collectCsrfToken($session)); ?>, '_blank', 500, 450, '', '', {
                 resolvePromiseOn: 'close'
             }).then(function (data) {
                 top.restoreSession();
@@ -379,8 +397,8 @@ if ($formid) {
 </head>
 <body class="body_top">
     <div class="container">
-        <form method="post" enctype="multipart/form-data" id="image-capture-form" class="mt-4" action="<?php echo $rootdir ?>/forms/image_capture/new.php?id=<?php echo attr_url($formid); ?>">
-            <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfUtils::collectCsrfToken()); ?>" />
+        <form method="post" enctype="multipart/form-data" id="image-capture-form" class="mt-4" action="<?php echo attr($rootdir); ?>/forms/image_capture/new.php?id=<?php echo attr_url($formid); ?>&amp;pid=<?php echo attr_url($pid); ?>&amp;encounter=<?php echo attr_url($encounter); ?>&amp;popup=<?php echo attr_url((int)($_GET['popup'] ?? 0)); ?>">
+            <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfUtils::collectCsrfToken($session)); ?>" />
             <input type="hidden" id="capturedImages" name="capturedImages" value="">
             <!-- Notes Section -->
             <div class="card">
@@ -391,7 +409,7 @@ if ($formid) {
                     <div class="form-group row">
                         <label for="form_notes" class="col-sm-2 col-form-label dehead"><?php echo xlt('Comments'); ?></label>
                         <div class="col-sm-10">
-                            <textarea id="form_notes" name="form_notes" rows="4" class="form-control"><?php echo text($row['notes']); ?></textarea>
+                            <textarea id="form_notes" name="form_notes" rows="4" class="form-control"><?php echo text($row['notes'] ?? ''); ?></textarea>
                         </div>
                     </div>
                 </div>
@@ -428,12 +446,12 @@ if ($formid) {
                             <input type="hidden" name="MAX_FILE_SIZE" value="12000000" />
                             <div id="preview-container" class="text-center">
 <?php
-$baseurl = $GLOBALS['webroot'] . "/sites/default/documents/" . check_file_dir_name($pid) . "/encounters/";
+$baseurl = $rootdir . '/forms/image_capture/image.php?id=' . $formid . '&file=';
 
 if ($formid && !empty($savedImages)) {
     foreach ($savedImages as $basename) {
         if (preg_match('/^' . preg_quote(check_file_dir_name($encounter), '/') . '_' . preg_quote(check_file_dir_name($formid), '/') . '_\d+\.jpg$/', $basename)) {
-            $imgUrl = $baseurl . $basename;
+            $imgUrl = $baseurl . rawurlencode($basename);
             echo '<div class="image-preview">';
             echo '<input type="checkbox" name="selectedImages[]" value="' . attr($basename) . '" checked>';
             echo '<img src="' . attr($imgUrl) . '" alt="Captured Image" />';
@@ -447,13 +465,14 @@ if ($formid && !empty($savedImages)) {
                     </div>
                 </div>
             </div>
+            <label><input type="checkbox" name="confirm_remove_images" value="1"> Confirm removal of unchecked existing images</label>
             <!-- Buttons Section -->
             <div class="mt-3 text-center">
                 <div class="btn-group">
                     <button type="submit" class="btn btn-primary" name='bn_save' value="save"><?php echo xlt('Save'); ?></button>
                     <button type="button" class="btn btn-primary" onclick="newEvt()"><?php echo xlt('Add Appointment'); ?></button>
                     <button type="button" id="toggleWebcamButton" class="btn btn-success"><?php echo xlt('Enable Webcam'); ?></button>
-                    <?php if ($formrow['id'] && AclMain::aclCheckCore('admin', 'super')) { ?>
+                    <?php if (($formrow['id'] ?? 0) && AclMain::aclCheckCore('admin', 'super')) { ?>
                         <input type="hidden" id="delete" name="delete" value="">
                         <button type="button" class="btn btn-danger" onclick="return deleteme(event);"><?php echo xlt('Delete'); ?></button>
                     <?php } ?>
