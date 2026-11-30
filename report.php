@@ -12,12 +12,21 @@
  * @license   https://github.com/openemr/openemr/blob/master/LICENSE GNU General Public License 3
  */
 
-require_once("../../globals.php");
-require_once($GLOBALS["srcdir"] . "/api.inc.php");
+require_once(__DIR__ . "/../../globals.php");
+require_once(\OpenEMR\Core\OEGlobalsBag::getInstance()->getSrcDir() . "/api.inc.php");
 
 function image_capture_report($pid, $useless_encounter, $cols, $id)
 {
-    global $webserver_root, $web_root, $encounter;
+    $bag = \OpenEMR\Core\OEGlobalsBag::getInstance();
+    $encounter = $bag->get('encounter');
+    if ((int)$pid !== (int)\OpenEMR\Common\Session\PatientSessionUtil::getPid() ||
+        !\OpenEMR\Common\Acl\AclMain::aclCheckCore('encounters', 'notes')) {
+        return;
+    }
+    $owner = \OpenEMR\Common\Forms\EncounterFormAccess::fetchFormOwner((int)$id, 'image_capture');
+    if (!$owner || $owner['pid'] !== (int)$pid || $owner['encounter'] !== (int)($useless_encounter ?: $encounter)) {
+        return;
+    }
 
     // In the case of a patient report, the passed encounter is vital.
     $thisenc = $useless_encounter ? $useless_encounter : $encounter;
@@ -37,13 +46,13 @@ function image_capture_report($pid, $useless_encounter, $cols, $id)
         while (true) {
             // Construct the image file path and URL
             $filename = "{$thisenc}_{$id}_{$image_index}.jpg";
-            $imagepath = $GLOBALS['OE_SITE_DIR'] . "/documents/" . check_file_dir_name($pid) . "/encounters/" . $filename;
-            $imageurl  = $web_root . "/sites/" . $_SESSION['site_id'] . "/documents/" . check_file_dir_name($pid) . "/encounters/" . $filename;
+            $imagepath = $bag->get('OE_SITE_DIR') . "/documents/" . check_file_dir_name($pid) . "/encounters/" . $filename;
+            $imageurl = $bag->getWebRoot() . '/interface/forms/image_capture/image.php?id=' . (int)$id . '&file=' . rawurlencode($filename);
 
             // Check if the image file exists and is readable
             if (is_file($imagepath) && is_readable($imagepath)) {
                 echo "<p>Displaying Image: $filename</p>";
-                echo "<img src='$imageurl' alt='Captured Image'";
+                echo "<img src='" . attr($imageurl) . "' alt='Captured Image'";
                 $asize = @getimagesize($imagepath);
                 if ($asize && $asize[0] > 750) {
                     echo " class='bigimage'";
